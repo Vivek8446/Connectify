@@ -5,7 +5,7 @@ import { auth, db } from '../firebase-config';
 
 
 // eslint-disable-next-line react/prop-types
-function Chat({ room }) {
+function Chat({ room, onLeaveRoom, onSignOut }) {
     const [messages, setMessages] = useState([]);
     const [newMessage, setNewMessage] = useState("");
     const [currentUser, setCurrentUser] = useState(() => auth.currentUser);
@@ -83,19 +83,45 @@ function Chat({ room }) {
     };
 
     return (
-        <div className='flex justify-center items-center w-full px-4'>
-            <div className='chat-app w-full max-w-2xl bg-slate-900/80 backdrop-blur-md border border-slate-700/80 rounded-2xl shadow-2xl p-5 sm:p-6'>
-                <div className='header text-white flex flex-col sm:flex-row sm:items-center sm:justify-between border-b border-slate-700/80 pb-4 mb-4 gap-2'>
-                    <h1 className='font-bold text-2xl font-mono tracking-tight text-teal-400'>
-                        Connectify
-                    </h1>
-                    <div className='inline-flex items-center justify-center gap-2 bg-slate-800 border border-slate-700 px-3 py-1 rounded-full text-sm font-mono text-slate-200'>
-                        <span className='w-2 h-2 rounded-full bg-teal-400'></span>
-                        <span>Room: {room}</span>
+        <div className='h-dvh w-full flex flex-col bg-slate-900 p-3 sm:p-5'>
+            <div className='chat-app flex flex-col flex-1 min-h-0 w-full max-w-5xl mx-auto bg-slate-900/90 backdrop-blur-md border border-slate-700/80 rounded-2xl shadow-2xl p-4 sm:p-6'>
+                <div className='header shrink-0 text-white flex flex-wrap items-center justify-between border-b border-slate-700/80 pb-3 sm:pb-4 mb-3 sm:mb-4 gap-3'>
+                    <div className='flex items-center gap-3'>
+                        <h1 className='font-bold text-xl sm:text-2xl font-mono tracking-tight text-teal-400'>
+                            Connectify
+                        </h1>
+                        <div className='inline-flex items-center gap-2 bg-slate-800 border border-slate-700 px-3 py-1 rounded-full text-xs sm:text-sm font-mono text-slate-200'>
+                            <span className='w-2 h-2 rounded-full bg-teal-400'></span>
+                            <span>Room: {room}</span>
+                        </div>
+                    </div>
+
+                    <div className='flex items-center gap-2 ml-auto'>
+                        {onLeaveRoom && (
+                            <button
+                                type='button'
+                                onClick={onLeaveRoom}
+                                className='inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs sm:text-sm font-medium text-slate-200 bg-slate-800 border border-slate-700 hover:bg-slate-700 hover:text-white transition'
+                            >
+                                <svg className='w-4 h-4' fill='none' stroke='currentColor' viewBox='0 0 24 24' xmlns='http://www.w3.org/2000/svg'>
+                                    <path strokeLinecap='round' strokeLinejoin='round' strokeWidth='2' d='M15 19l-7-7 7-7' />
+                                </svg>
+                                <span>Leave Room</span>
+                            </button>
+                        )}
+                        {onSignOut && (
+                            <button
+                                type='button'
+                                onClick={onSignOut}
+                                className='px-4 py-1.5 rounded-full text-xs sm:text-sm font-semibold text-white bg-red-600 hover:bg-red-500 transition shadow-md'
+                            >
+                                Sign Out
+                            </button>
+                        )}
                     </div>
                 </div>
 
-                <div className='messages flex flex-col gap-3 text-white bg-slate-950/60 border border-slate-800 p-4 rounded-xl overflow-y-auto h-[55vh] min-h-[320px] max-h-[500px]'>
+                <div className='messages flex-1 min-h-0 flex flex-col gap-3 text-white bg-slate-950/60 border border-slate-800 p-4 rounded-xl overflow-y-auto'>
                     {messages.length === 0 ? (
                         <div className='flex-1 flex items-center justify-center text-slate-500 text-sm font-mono'>
                             No messages yet. Start the conversation!
@@ -150,7 +176,7 @@ function Chat({ room }) {
                     <div ref={messagesEndRef} />
                 </div>
 
-                <form onSubmit={handleSubmit} className='new-message-form flex items-center gap-3 mt-4'>
+                <form onSubmit={handleSubmit} className='new-message-form shrink-0 flex items-center gap-3 mt-3 sm:mt-4'>
                     <input
                         type='text'
                         className='new-message-input flex-1 bg-slate-800 text-white placeholder-slate-400 border border-slate-700 rounded-full px-5 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-teal-500 focus:border-transparent transition'
