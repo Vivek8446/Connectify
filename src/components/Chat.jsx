@@ -451,7 +451,7 @@ function Chat({ room, onLeaveRoom, onSignOut }) {
                                         onClick={() => setEditingImageId(img.id)}
                                         className='w-full py-1 rounded bg-slate-800 hover:bg-teal-600/80 border border-slate-700 text-[11px] font-medium text-slate-200 hover:text-white transition'
                                     >
-                                        Edit / Resize
+                                        Crop / Resize
                                     </button>
                                 </div>
                             ))}

@@ -5,8 +5,16 @@ const MAX_RAW_FILE_BYTES = 10 * 1024 * 1024; // 10 MB pre-compression guard
 const MAX_DATA_URL_LENGTH = 500_000; // Per-image safety cap under Firestore's 1 MB doc limit
 
 /**
- * Resize and compress an image File/Blob in the browser into a JPEG data URL
+ * Resize, optionally crop, and compress an image File/Blob in the browser into a JPEG data URL
  * and return the compressed result along with dimensions and byte estimate.
+ *
+ * @param {File|Blob} file
+ * @param {object} [options]
+ * @param {number} [options.maxDimension]
+ * @param {number} [options.quality]
+ * @param {number} [options.maxDataUrlLength]
+ * @param {boolean} [options.autoStepDownQuality]
+ * @param {{ x: number, y: number, width: number, height: number }} [options.crop] Normalized 0..1 crop rectangle
  */
 export async function compressImage(
     file,
@@ -15,6 +23,7 @@ export async function compressImage(
         quality = DEFAULT_QUALITY,
         maxDataUrlLength = MAX_DATA_URL_LENGTH,
         autoStepDownQuality = true,
+        crop = { x: 0, y: 0, width: 1, height: 1 },
     } = {}
 ) {
     if (!file || !file.type?.startsWith("image/")) {
@@ -29,7 +38,13 @@ export async function compressImage(
 
     try {
         const img = await loadImage(objectUrl);
-        const { width, height } = fitDimensions(img.width, img.height, maxDimension);
+        const normalizedCrop = normalizeCrop(crop);
+        const sx = Math.round(normalizedCrop.x * img.width);
+        const sy = Math.round(normalizedCrop.y * img.height);
+        const sw = Math.max(1, Math.round(normalizedCrop.width * img.width));
+        const sh = Math.max(1, Math.round(normalizedCrop.height * img.height));
+
+        const { width, height } = fitDimensions(sw, sh, maxDimension);
 
         const canvas = document.createElement("canvas");
         canvas.width = width;
@@ -43,7 +58,7 @@ export async function compressImage(
         // Fill white background so transparent PNGs/WebPs don't turn black in JPEG
         ctx.fillStyle = "#ffffff";
         ctx.fillRect(0, 0, width, height);
-        ctx.drawImage(img, 0, 0, width, height);
+        ctx.drawImage(img, sx, sy, sw, sh, 0, 0, width, height);
 
         let appliedQuality = quality;
         let dataUrl = canvas.toDataURL("image/jpeg", appliedQuality);
@@ -67,6 +82,7 @@ export async function compressImage(
             originalHeight: img.height,
             quality: appliedQuality,
             maxDimension,
+            crop: normalizedCrop,
             sizeBytes: estimateDataUrlBytes(dataUrl),
         };
     } finally {
@@ -93,6 +109,14 @@ function loadImage(src) {
         img.onerror = () => reject(new Error("Failed to read the selected image."));
         img.src = src;
     });
+}
+
+function normalizeCrop(crop) {
+    const x = Math.max(0, Math.min(0.95, Number(crop?.x ?? 0)));
+    const y = Math.max(0, Math.min(0.95, Number(crop?.y ?? 0)));
+    const width = Math.max(0.05, Math.min(1 - x, Number(crop?.width ?? 1)));
+    const height = Math.max(0.05, Math.min(1 - y, Number(crop?.height ?? 1)));
+    return { x, y, width, height };
 }
 
 function fitDimensions(width, height, maxDimension) {
