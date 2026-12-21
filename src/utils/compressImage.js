@@ -1,19 +1,20 @@
 const DEFAULT_MAX_DIMENSION = 800;
 const DEFAULT_QUALITY = 0.72;
-const MIN_QUALITY = 0.4;
+const MIN_QUALITY = 0.35;
 const MAX_RAW_FILE_BYTES = 10 * 1024 * 1024; // 10 MB pre-compression guard
-const MAX_DATA_URL_LENGTH = 500_000; // Stay well under Firestore's 1 MB document limit
+const MAX_DATA_URL_LENGTH = 500_000; // Per-image safety cap under Firestore's 1 MB doc limit
 
 /**
- * Resize and compress an image File in the browser into a JPEG data URL
- * suitable for storing in a Firestore document.
+ * Resize and compress an image File/Blob in the browser into a JPEG data URL
+ * and return the compressed result along with dimensions and byte estimate.
  */
-export async function compressImageToDataUrl(
+export async function compressImage(
     file,
     {
         maxDimension = DEFAULT_MAX_DIMENSION,
-        initialQuality = DEFAULT_QUALITY,
+        quality = DEFAULT_QUALITY,
         maxDataUrlLength = MAX_DATA_URL_LENGTH,
+        autoStepDownQuality = true,
     } = {}
 ) {
     if (!file || !file.type?.startsWith("image/")) {
@@ -44,22 +45,45 @@ export async function compressImageToDataUrl(
         ctx.fillRect(0, 0, width, height);
         ctx.drawImage(img, 0, 0, width, height);
 
-        let quality = initialQuality;
-        let dataUrl = canvas.toDataURL("image/jpeg", quality);
+        let appliedQuality = quality;
+        let dataUrl = canvas.toDataURL("image/jpeg", appliedQuality);
 
-        while (dataUrl.length > maxDataUrlLength && quality > MIN_QUALITY) {
-            quality = Math.max(MIN_QUALITY, Number((quality - 0.1).toFixed(2)));
-            dataUrl = canvas.toDataURL("image/jpeg", quality);
+        if (autoStepDownQuality) {
+            while (dataUrl.length > maxDataUrlLength && appliedQuality > MIN_QUALITY) {
+                appliedQuality = Math.max(MIN_QUALITY, Number((appliedQuality - 0.1).toFixed(2)));
+                dataUrl = canvas.toDataURL("image/jpeg", appliedQuality);
+            }
         }
 
         if (dataUrl.length > maxDataUrlLength) {
-            throw new Error("Compressed image is still too large for Firestore. Try a smaller image.");
+            throw new Error("Compressed image is still too large for Firestore. Try reducing the size or quality.");
         }
 
-        return dataUrl;
+        return {
+            dataUrl,
+            width,
+            height,
+            originalWidth: img.width,
+            originalHeight: img.height,
+            quality: appliedQuality,
+            maxDimension,
+            sizeBytes: estimateDataUrlBytes(dataUrl),
+        };
     } finally {
         URL.revokeObjectURL(objectUrl);
     }
+}
+
+export function estimateDataUrlBytes(dataUrl) {
+    const base64Index = dataUrl.indexOf(",");
+    if (base64Index === -1) return dataUrl.length;
+    const base64Length = dataUrl.length - (base64Index + 1);
+    return Math.round((base64Length * 3) / 4);
+}
+
+export function formatBytes(bytes) {
+    if (bytes < 1024) return `${bytes} B`;
+    return `${Math.round(bytes / 1024)} KB`;
 }
 
 function loadImage(src) {

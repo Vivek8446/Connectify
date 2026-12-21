@@ -14,19 +14,21 @@ import {
 } from 'firebase/firestore';
 import { onAuthStateChanged } from 'firebase/auth';
 import { auth, db } from '../firebase-config';
-import { compressImageToDataUrl } from '../utils/compressImage';
+import { compressImage, formatBytes } from '../utils/compressImage';
+import ImageResizeModal from './ImageResizeModal';
 
 const MESSAGE_RETENTION_DAYS = 7; // Change to 14 for 2-week retention
 const MESSAGE_RETENTION_MS = MESSAGE_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 const CLEANUP_BATCH_LIMIT = 200;
+const MAX_TOTAL_IMAGES_LENGTH = 750_000; // Combined data URL cap to stay under Firestore's 1 MB doc limit
 
 // eslint-disable-next-line react/prop-types
 function Chat({ room, onLeaveRoom, onSignOut }) {
     const [messages, setMessages] = useState([]);
     const [newMessage, setNewMessage] = useState("");
     const [currentUser, setCurrentUser] = useState(() => auth.currentUser);
-    const [imageDataUrl, setImageDataUrl] = useState(null);
-    const [imageName, setImageName] = useState("");
+    const [pendingImages, setPendingImages] = useState([]);
+    const [editingImageId, setEditingImageId] = useState(null);
     const [isCompressing, setIsCompressing] = useState(false);
     const [isSending, setIsSending] = useState(false);
     const [errorMessage, setErrorMessage] = useState("");
@@ -95,52 +97,137 @@ function Chat({ room, onLeaveRoom, onSignOut }) {
         messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
     }, [messages]);
 
-    const clearSelectedImage = () => {
-        setImageDataUrl(null);
-        setImageName("");
+    const clearPendingImages = () => {
+        setPendingImages([]);
+        setEditingImageId(null);
         if (fileInputRef.current) {
             fileInputRef.current.value = "";
         }
     };
 
-    const handleImageSelect = async (e) => {
-        const file = e.target.files?.[0];
-        if (!file) return;
+    const removePendingImage = (id) => {
+        setPendingImages((prev) => prev.filter((img) => img.id !== id));
+        if (editingImageId === id) {
+            setEditingImageId(null);
+        }
+    };
+
+    const addImagesFromFiles = async (files) => {
+        const imageFiles = Array.from(files || []).filter((file) =>
+            file.type?.startsWith("image/")
+        );
+        if (imageFiles.length === 0) return;
 
         setErrorMessage("");
         setIsCompressing(true);
+
         try {
-            const compressed = await compressImageToDataUrl(file);
-            setImageDataUrl(compressed);
-            setImageName(file.name);
+            const compressedItems = [];
+            for (const file of imageFiles) {
+                const compressed = await compressImage(file);
+                compressedItems.push({
+                    id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+                    file,
+                    name: file.name || `pasted-image-${Date.now()}.png`,
+                    ...compressed,
+                });
+            }
+
+            setPendingImages((prev) => {
+                const currentLength = prev.reduce((sum, img) => sum + img.dataUrl.length, 0);
+                let runningLength = currentLength;
+                const accepted = [];
+                let rejectedCount = 0;
+
+                for (const item of compressedItems) {
+                    if (runningLength + item.dataUrl.length <= MAX_TOTAL_IMAGES_LENGTH) {
+                        accepted.push(item);
+                        runningLength += item.dataUrl.length;
+                    } else {
+                        rejectedCount += 1;
+                    }
+                }
+
+                if (rejectedCount > 0) {
+                    setErrorMessage(
+                        `${rejectedCount} image(s) skipped to stay under the 1 MB message size limit. You can resize existing images or send in another message.`
+                    );
+                }
+
+                return [...prev, ...accepted];
+            });
         } catch (error) {
-            clearSelectedImage();
-            setErrorMessage(error.message || "Could not process the selected image.");
+            setErrorMessage(error.message || "Could not process the selected image(s).");
         } finally {
             setIsCompressing(false);
+            if (fileInputRef.current) {
+                fileInputRef.current.value = "";
+            }
         }
+    };
+
+    const handleImageSelect = async (e) => {
+        await addImagesFromFiles(e.target.files);
+    };
+
+    const handlePaste = async (e) => {
+        const clipboardItems = e.clipboardData?.items;
+        if (!clipboardItems) return;
+
+        const pastedFiles = [];
+        for (const item of clipboardItems) {
+            if (item.kind === "file" && item.type?.startsWith("image/")) {
+                const file = item.getAsFile();
+                if (file) pastedFiles.push(file);
+            }
+        }
+
+        if (pastedFiles.length > 0) {
+            e.preventDefault();
+            await addImagesFromFiles(pastedFiles);
+        }
+    };
+
+    const handleApplyResize = (id, updated) => {
+        setErrorMessage("");
+        setPendingImages((prev) => {
+            const otherLength = prev
+                .filter((img) => img.id !== id)
+                .reduce((sum, img) => sum + img.dataUrl.length, 0);
+
+            if (otherLength + updated.dataUrl.length > MAX_TOTAL_IMAGES_LENGTH) {
+                setErrorMessage(
+                    "Resized image exceeds the 1 MB combined message limit. Try a smaller dimension or lower quality."
+                );
+                return prev;
+            }
+
+            return prev.map((img) => (img.id === id ? { ...img, ...updated } : img));
+        });
+        setEditingImageId(null);
     };
 
     const sendMessage = async () => {
         const trimmedMessage = newMessage.trim();
-        if ((!trimmedMessage && !imageDataUrl) || isSending || isCompressing) return;
+        if ((!trimmedMessage && pendingImages.length === 0) || isSending || isCompressing) return;
 
         const activeUser = currentUser || auth.currentUser;
         if (!activeUser) return;
 
         const pendingText = trimmedMessage;
-        const pendingImage = imageDataUrl;
-        const pendingImageName = imageName;
+        const imagesToSend = pendingImages;
 
         setErrorMessage("");
         setIsSending(true);
         setNewMessage("");
-        clearSelectedImage();
+        clearPendingImages();
 
         try {
             await addDoc(collection(db, "messages"), {
                 text: pendingText,
-                ...(pendingImage ? { imageUrl: pendingImage } : {}),
+                ...(imagesToSend.length > 0
+                    ? { images: imagesToSend.map((img) => img.dataUrl) }
+                    : {}),
                 createdAt: serverTimestamp(),
                 expiresAt: Timestamp.fromDate(new Date(Date.now() + MESSAGE_RETENTION_MS)),
                 user: activeUser.displayName || "Anonymous",
@@ -150,9 +237,8 @@ function Chat({ room, onLeaveRoom, onSignOut }) {
         } catch (error) {
             console.error("Failed to send message:", error);
             setNewMessage(pendingText);
-            if (pendingImage) {
-                setImageDataUrl(pendingImage);
-                setImageName(pendingImageName);
+            if (imagesToSend.length > 0) {
+                setPendingImages(imagesToSend);
             }
             setErrorMessage("Failed to send message. Please try again.");
         } finally {
@@ -231,6 +317,12 @@ function Chat({ room, onLeaveRoom, onSignOut }) {
                                 : Boolean(currentUser?.displayName) && message.user === currentUser.displayName;
                             const timeLabel = formatTime(message.createdAt);
 
+                            const messageImages = Array.isArray(message.images)
+                                ? message.images
+                                : message.imageUrl
+                                    ? [message.imageUrl]
+                                    : [];
+
                             return (
                                 <div
                                     key={message.id}
@@ -248,35 +340,42 @@ function Chat({ room, onLeaveRoom, onSignOut }) {
                                         >
                                             {isOwnMessage ? 'You' : message.user}
                                         </span>
-                                            <div
-                                                className={`px-4 py-2.5 rounded-2xl shadow-md text-left text-sm leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] ${
-                                                    isOwnMessage
-                                                        ? 'bg-teal-600 text-white rounded-br-sm'
-                                                        : 'bg-slate-800 text-slate-100 border border-slate-700/80 rounded-bl-sm'
-                                                }`}
-                                            >
-                                                {message.imageUrl && (
-                                                    <img
-                                                        src={message.imageUrl}
-                                                        alt='Shared attachment'
-                                                        loading='lazy'
-                                                        onClick={() => setLightboxImage(message.imageUrl)}
-                                                        className={`max-w-[260px] sm:max-w-xs max-h-72 rounded-xl object-cover cursor-pointer hover:opacity-95 transition ${
-                                                            message.text ? 'mb-2' : ''
-                                                        }`}
-                                                    />
-                                                )}
-                                                {message.text && <p>{message.text}</p>}
-                                                {timeLabel && (
-                                                    <span
-                                                        className={`block text-[10px] mt-1 text-right ${
-                                                            isOwnMessage ? 'text-teal-100/80' : 'text-slate-400'
-                                                        }`}
-                                                    >
-                                                        {timeLabel}
-                                                    </span>
-                                                )}
-                                            </div>
+                                        <div
+                                            className={`px-4 py-2.5 rounded-2xl shadow-md text-left text-sm leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] ${
+                                                isOwnMessage
+                                                    ? 'bg-teal-600 text-white rounded-br-sm'
+                                                    : 'bg-slate-800 text-slate-100 border border-slate-700/80 rounded-bl-sm'
+                                            }`}
+                                        >
+                                            {messageImages.length > 0 && (
+                                                <div
+                                                    className={`grid gap-2 ${
+                                                        messageImages.length > 1 ? 'grid-cols-2' : 'grid-cols-1'
+                                                    } ${message.text ? 'mb-2' : ''}`}
+                                                >
+                                                    {messageImages.map((imgSrc, idx) => (
+                                                        <img
+                                                            key={idx}
+                                                            src={imgSrc}
+                                                            alt={`Shared attachment ${idx + 1}`}
+                                                            loading='lazy'
+                                                            onClick={() => setLightboxImage(imgSrc)}
+                                                            className='w-full max-w-[260px] sm:max-w-xs max-h-72 rounded-xl object-cover cursor-pointer hover:opacity-95 transition'
+                                                        />
+                                                    ))}
+                                                </div>
+                                            )}
+                                            {message.text && <p>{message.text}</p>}
+                                            {timeLabel && (
+                                                <span
+                                                    className={`block text-[10px] mt-1 text-right ${
+                                                        isOwnMessage ? 'text-teal-100/80' : 'text-slate-400'
+                                                    }`}
+                                                >
+                                                    {timeLabel}
+                                                </span>
+                                            )}
+                                        </div>
                                     </div>
                                 </div>
                             );
@@ -299,37 +398,77 @@ function Chat({ room, onLeaveRoom, onSignOut }) {
                     </div>
                 )}
 
-                {imageDataUrl && (
-                    <div className='shrink-0 mt-3 flex items-center gap-3 bg-slate-800/80 border border-slate-700 rounded-xl p-2.5'>
-                        <img
-                            src={imageDataUrl}
-                            alt='Selected preview'
-                            className='w-14 h-14 rounded-lg object-cover border border-slate-600'
-                        />
-                        <div className='flex-1 min-w-0'>
-                            <p className='text-xs text-slate-200 font-medium truncate'>
-                                {imageName || 'Selected image'}
-                            </p>
-                            <p className='text-[11px] text-slate-400'>
-                                Compressed & ready to send
-                            </p>
+                {pendingImages.length > 0 && (
+                    <div className='shrink-0 mt-3 bg-slate-800/80 border border-slate-700 rounded-xl p-2.5'>
+                        <div className='flex items-center justify-between text-[11px] text-slate-400 mb-2 px-1'>
+                            <span>
+                                {pendingImages.length} {pendingImages.length === 1 ? 'image' : 'images'} attached
+                            </span>
+                            <div className='flex items-center gap-3'>
+                                <span className='font-mono'>
+                                    Total: {formatBytes(pendingImages.reduce((sum, img) => sum + img.sizeBytes, 0))}
+                                </span>
+                                <button
+                                    type='button'
+                                    onClick={clearPendingImages}
+                                    className='text-slate-300 hover:text-red-300 transition'
+                                >
+                                    Clear all
+                                </button>
+                            </div>
                         </div>
-                        <button
-                            type='button'
-                            onClick={clearSelectedImage}
-                            className='w-7 h-7 inline-flex items-center justify-center rounded-full bg-slate-700 hover:bg-slate-600 text-slate-200 text-sm transition'
-                            aria-label='Remove selected image'
-                        >
-                            ×
-                        </button>
+                        <div className='flex gap-2.5 overflow-x-auto pb-1'>
+                            {pendingImages.map((img) => (
+                                <div
+                                    key={img.id}
+                                    className='relative shrink-0 w-36 bg-slate-900/90 border border-slate-700 rounded-lg p-1.5 flex flex-col gap-1.5'
+                                >
+                                    <div className='relative'>
+                                        <img
+                                            src={img.dataUrl}
+                                            alt={img.name}
+                                            className='w-full h-20 rounded object-cover border border-slate-700/80'
+                                        />
+                                        <button
+                                            type='button'
+                                            onClick={() => removePendingImage(img.id)}
+                                            className='absolute -top-1.5 -right-1.5 w-5 h-5 inline-flex items-center justify-center rounded-full bg-slate-800 border border-slate-600 hover:bg-red-600 text-white text-xs transition'
+                                            aria-label={`Remove ${img.name}`}
+                                        >
+                                            ×
+                                        </button>
+                                    </div>
+                                    <div className='flex items-center justify-between gap-1 text-[10px] text-slate-300 px-0.5'>
+                                        <span className='font-mono truncate'>
+                                            {img.width}×{img.height}
+                                        </span>
+                                        <span className='text-slate-400 shrink-0'>
+                                            {formatBytes(img.sizeBytes)}
+                                        </span>
+                                    </div>
+                                    <button
+                                        type='button'
+                                        onClick={() => setEditingImageId(img.id)}
+                                        className='w-full py-1 rounded bg-slate-800 hover:bg-teal-600/80 border border-slate-700 text-[11px] font-medium text-slate-200 hover:text-white transition'
+                                    >
+                                        Edit / Resize
+                                    </button>
+                                </div>
+                            ))}
+                        </div>
                     </div>
                 )}
 
-                <form onSubmit={handleSubmit} className='new-message-form shrink-0 flex items-center gap-2 sm:gap-3 mt-3 sm:mt-4'>
+                <form
+                    onSubmit={handleSubmit}
+                    onPaste={handlePaste}
+                    className='new-message-form shrink-0 flex items-center gap-2 sm:gap-3 mt-3 sm:mt-4'
+                >
                     <input
                         ref={fileInputRef}
                         type='file'
                         accept='image/*'
+                        multiple
                         onChange={handleImageSelect}
                         className='hidden'
                     />
@@ -337,8 +476,8 @@ function Chat({ room, onLeaveRoom, onSignOut }) {
                         type='button'
                         onClick={() => fileInputRef.current?.click()}
                         disabled={isCompressing || isSending}
-                        title='Attach image'
-                        aria-label='Attach image'
+                        title='Attach images (or paste with Ctrl/Cmd+V)'
+                        aria-label='Attach images'
                         className='inline-flex items-center justify-center w-11 h-11 shrink-0 rounded-full bg-slate-800 border border-slate-700 text-slate-300 hover:text-white hover:bg-slate-700 disabled:opacity-40 disabled:cursor-not-allowed transition'
                     >
                         <svg className='w-5 h-5' fill='none' stroke='currentColor' viewBox='0 0 24 24' xmlns='http://www.w3.org/2000/svg'>
@@ -348,14 +487,14 @@ function Chat({ room, onLeaveRoom, onSignOut }) {
                     <input
                         type='text'
                         className='new-message-input flex-1 bg-slate-800 text-white placeholder-slate-400 border border-slate-700 rounded-full px-5 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-teal-500 focus:border-transparent transition'
-                        placeholder={isCompressing ? 'Compressing image...' : 'Type your message and press Enter...'}
+                        placeholder={isCompressing ? 'Compressing image(s)...' : 'Type a message or paste image(s)...'}
                         onChange={(e) => setNewMessage(e.target.value)}
                         onKeyDown={handleKeyDown}
                         value={newMessage}
                     />
                     <button
                         type='submit'
-                        disabled={(!newMessage.trim() && !imageDataUrl) || isCompressing || isSending}
+                        disabled={(!newMessage.trim() && pendingImages.length === 0) || isCompressing || isSending}
                         className='inline-flex items-center justify-center gap-2 px-6 py-3 text-sm font-semibold text-white bg-teal-600 rounded-full hover:bg-teal-500 active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-teal-600 transition shadow-md'
                     >
                         <span>{isSending ? 'Sending...' : 'Send'}</span>
@@ -371,6 +510,14 @@ function Chat({ room, onLeaveRoom, onSignOut }) {
                     </button>
                 </form>
             </div>
+
+            {editingImageId && pendingImages.find((img) => img.id === editingImageId) && (
+                <ImageResizeModal
+                    imageItem={pendingImages.find((img) => img.id === editingImageId)}
+                    onApply={handleApplyResize}
+                    onClose={() => setEditingImageId(null)}
+                />
+            )}
 
             {lightboxImage && (
                 <div
